@@ -1,0 +1,4 @@
+streamlit>=1.30.0
+markdown>=3.5
+requests>=2.31.0
+mineru>=2.0
