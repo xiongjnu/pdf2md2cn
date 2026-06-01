@@ -89,6 +89,28 @@ def _is_fully_done(pdf_name: str) -> bool:
     return all(k in entry for k in stages)
 
 
+def _needs_processing_in_enabled_stages(pdf_name: str) -> bool:
+    """判断文件在当前启用的阶段中是否需要处理。
+
+    如果只启用 convert：只显示没有 convert 的文件
+    如果只启用 translate：只显示已 convert 但未 translate 的文件
+    如果只启用 html：只显示已 translate 但未 html 的文件
+    多个阶段组合时，只要任一阶段需要处理就显示
+    """
+    state = _load_state()
+    entry = state.get(pdf_name, {})
+    enabled = _enabled_stages()
+
+    if not enabled:
+        return True  # 如果没有启用任何阶段，显示所有文件
+
+    # 检查每个启用阶段，看是否需要处理
+    for stage in enabled:
+        if stage not in entry:
+            return True  # 该阶段未完成，需要处理
+    return False
+
+
 def _get_pending_pdfs() -> list[Path]:
     """获取待处理的 PDF。优先处理选中的文件，没有选中则处理全部待处理文件。"""
     pdfs = sorted(WATCH_DIR.rglob("*.pdf"))
@@ -386,34 +408,35 @@ def _render_file_tree():
     if "batch_mode" not in st.session_state:
         st.session_state.batch_mode = False
 
-    # 统计各状态文件数
-    state = _load_state()
-    pending = [p for p in all_pdfs if not _is_fully_done(p.name)]
-    done = [p for p in all_pdfs if _is_fully_done(p.name)]
+    # 统计各状态文件数（基于当前启用的阶段）
+    files_needing_work = [p for p in all_pdfs if _needs_processing_in_enabled_stages(p.name)]
+    files_done = [p for p in all_pdfs if not _needs_processing_in_enabled_stages(p.name)]
 
     # 工具栏 - 始终显示批量操作功能
-    st.caption(f"总计: {len(all_pdfs)} 个文件 | ⏳ 待处理: {len(pending)} | ✅ 已完成: {len(done)}")
+    st.caption(f"📁 监控中: {len(all_pdfs)} 个文件 | ⏳ 当前阶段待处理: {len(files_needing_work)} | ✅ 当前阶段已完成: {len(files_done)}")
 
     has_selection = len(st.session_state.batch_selected) > 0
     selected_count = len(st.session_state.batch_selected)
-    selected_done = [n for n in st.session_state.batch_selected if _is_fully_done(n)]
+    # 基于当前阶段的"已完成"判断
+    selected_done = [n for n in st.session_state.batch_selected if not _needs_processing_in_enabled_stages(n)]
 
     col1, col2, col3, col4 = st.columns([1, 1, 1.2, 1.2])
 
     with col1:
-        all_names = {p.name for p in all_pdfs}
-        is_all_selected = len(st.session_state.batch_selected) == len(all_names) and len(all_names) > 0
+        # 全选只针对当前阶段需要处理的文件
+        work_names = {p.name for p in files_needing_work}
+        is_all_selected = len(st.session_state.batch_selected) == len(work_names) and len(work_names) > 0
 
         if is_all_selected:
             if st.button("❌ 全不选", key="btn_unselect_all", use_container_width=True):
                 st.session_state.batch_selected = set()
-                for name in all_names:
+                for name in work_names:
                     st.session_state[f"chk_{name}"] = False
                 st.rerun()
         else:
             if st.button("✓ 全选", key="btn_select_all", use_container_width=True):
-                st.session_state.batch_selected = all_names.copy()
-                for name in all_names:
+                st.session_state.batch_selected = work_names.copy()
+                for name in work_names:
                     st.session_state[f"chk_{name}"] = True
                 st.rerun()
 
@@ -471,39 +494,44 @@ def _render_file_tree():
             dirs[parent].append(p)
 
         for dir_name, files in sorted(dirs.items()):
-            pending_count = sum(1 for f in files if not _is_fully_done(f.name))
-            done_count = len(files) - pending_count
+            # 过滤：在当前启用阶段中需要处理的文件
+            files_needing_work = [f for f in files if _needs_processing_in_enabled_stages(f.name)]
+            if not files_needing_work:
+                continue  # 跳过不需要处理的文件夹
 
-            title = f"📁 {dir_name}/ ({len(files)} 个"
-            if pending_count > 0:
-                title += f", ⏳ {pending_count}"
-            if done_count > 0:
-                title += f", ✅ {done_count}"
-            title += ")"
+            # 统计基于当前需要处理的文件
+            pending_count = len(files_needing_work)
+            total_in_dir = len(files)
 
-            with st.expander(title, expanded=True):
-                # 文件夹全选按钮
-                folder_file_names = {f.name for f in files}
+            title = f"📁 {dir_name}/ ({pending_count} 个待处理"
+            if pending_count < total_in_dir:
+                title += f" / {total_in_dir} 总计)"
+            else:
+                title += ")"
+
+            with st.expander(title, expanded=False):
+                # 文件夹全选按钮（只针对当前需要处理的文件）
+                folder_file_names = {f.name for f in files_needing_work}
                 folder_selected = folder_file_names.issubset(st.session_state.batch_selected)
 
                 col_sel_all, _ = st.columns([1, 4])
                 with col_sel_all:
                     if folder_selected:
                         if st.button(f"❌ 取消全选", key=f"folder_unsel_{dir_name}", use_container_width=True):
-                            # 从 batch_selected 移除该文件夹所有文件
-                            for f in files:
+                            # 从 batch_selected 移除该文件夹需要处理的文件
+                            for f in files_needing_work:
                                 st.session_state.batch_selected.discard(f.name)
                                 st.session_state[f"chk_{f.name}"] = False
                             st.rerun()
                     else:
                         if st.button(f"✓ 全选该文件夹", key=f"folder_sel_{dir_name}", use_container_width=True):
-                            # 添加该文件夹所有文件到 batch_selected
-                            for f in files:
+                            # 添加该文件夹需要处理的文件到 batch_selected
+                            for f in files_needing_work:
                                 st.session_state.batch_selected.add(f.name)
                                 st.session_state[f"chk_{f.name}"] = True
                             st.rerun()
 
-                for pdf_path in files:
+                for pdf_path in files_needing_work:
                     _render_file_card(pdf_path)
     else:
         st.info("📭 监控目录为空，请上传 PDF 文件")
